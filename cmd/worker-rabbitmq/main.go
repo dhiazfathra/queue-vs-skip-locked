@@ -34,7 +34,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := jobdb.Open(ctx, *dsn)
+	// Not the signal context: see worker-skiplocked. Cancelling the stop
+	// signal must not tear the DB handle out from under an in-flight job.
+	pool, err := jobdb.OpenN(context.Background(), *dsn, int32(*concurrency)+4)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -75,20 +77,27 @@ func main() {
 					if !ok {
 						return
 					}
+					// Everything from here to the ack is uncancellable: a
+					// pool.Exec on an already-cancelled context can commit
+					// in Postgres and STILL return context.Canceled, leaving
+					// a durable claim row for a job this worker then drops.
+					// That is indistinguishable from real data loss in the
+					// reconciliation, in a cell where nothing crashed.
+					fin := context.WithoutCancel(ctx)
 					jobID, err := parseJobID(d)
 					if err != nil {
 						log.Printf("bad delivery: %v", err)
 						_ = d.Nack(false, false)
 						continue
 					}
-					if _, err := pool.Exec(ctx, `INSERT INTO claims (job_id, worker_id) VALUES ($1,$2)`, jobID, wid); err != nil {
+					if _, err := pool.Exec(fin, `INSERT INTO claims (job_id, worker_id) VALUES ($1,$2)`, jobID, wid); err != nil {
 						log.Printf("claim record: %v", err)
 					}
 					time.Sleep(workDur)
 					if envCrashJobID(jobID) {
 						os.Exit(137) // die before ack: message stays unacked, RabbitMQ redelivers
 					}
-					if _, err := pool.Exec(ctx, `INSERT INTO completions (job_id, worker_id) VALUES ($1,$2)`, jobID, wid); err != nil {
+					if _, err := pool.Exec(fin, `INSERT INTO completions (job_id, worker_id) VALUES ($1,$2)`, jobID, wid); err != nil {
 						log.Printf("completion record: %v", err)
 						_ = d.Nack(false, true)
 						continue

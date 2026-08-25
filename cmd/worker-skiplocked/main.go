@@ -35,7 +35,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := jobdb.Open(ctx, *dsn)
+	// The pool deliberately does NOT take the signal context: cancelling it
+	// means "stop accepting new work", not "tear down the database handle
+	// under a job that is already in flight".
+	pool, err := jobdb.OpenN(context.Background(), *dsn, int32(*concurrency)+4)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -53,7 +56,18 @@ func main() {
 					return
 				default:
 				}
-				got, err := claimAndProcess(ctx, pool, wid, *workMs, *claimStaleAfter)
+				// context.WithoutCancel: once a claim transaction starts it
+				// must run to completion. A Commit issued on an
+				// already-cancelled context is AMBIGUOUS -- pgx can return
+				// context.Canceled after Postgres has already applied the
+				// COMMIT -- so a worker shutting down would leave the claim
+				// durable in the database while silently abandoning the job,
+				// with no log line and no error. That produced exactly one
+				// claimed-but-never-completed row per orderly SIGTERM, which
+				// reconcile then scored as real at-least-once data loss in a
+				// cell where nothing had crashed. The loop-top ctx check
+				// above is the stop signal; a job in progress always drains.
+				got, err := claimAndProcess(context.WithoutCancel(ctx), pool, wid, *workMs, *claimStaleAfter)
 				if err != nil {
 					if errors.Is(err, context.Canceled) {
 						return
@@ -81,21 +95,41 @@ func claimAndProcess(ctx context.Context, pool *pgxpool.Pool, workerID string, w
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	// TWO targeted queries, never one OR. Combining them as
+	//   WHERE status='pending' OR (status='claimed' AND claimed_at < ...)
+	// makes the predicate non-sargable: the planner falls back to walking
+	// jobs_pkey in job_id order and filtering, so every claim re-scans the
+	// whole prefix of already-completed rows. Measured with 19k completed
+	// rows ahead of the queue, ONE claim cost 38,210 shared buffer hits and
+	// 8.4ms ("Rows Removed by Filter: 19000") against 5 buffers and 0.19ms
+	// for the split version -- a 7,600x difference that grows with every job
+	// finished. That is a defect in this claim loop, not a property of
+	// Postgres, and left in place it would have reported skip-locked as
+	// several times slower per worker than the brokers.
 	var jobID int64
 	err = tx.QueryRow(ctx, `
 		SELECT job_id FROM jobs
 		WHERE status = 'pending'
-		   OR (status = 'claimed' AND enqueued_at < now() - $1::interval)
 		ORDER BY job_id
 		FOR UPDATE SKIP LOCKED
-		LIMIT 1`, staleAfter.String()).Scan(&jobID)
+		LIMIT 1`).Scan(&jobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// No fresh work: fall back to reclaiming a job whose worker claimed
+		// it and then died without finishing (crash recovery).
+		err = tx.QueryRow(ctx, `
+			SELECT job_id FROM jobs
+			WHERE status = 'claimed' AND claimed_at < now() - $1::interval
+			ORDER BY job_id
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1`, staleAfter.String()).Scan(&jobID)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='claimed' WHERE job_id=$1`, jobID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='claimed', claimed_at=now() WHERE job_id=$1`, jobID); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO claims (job_id, worker_id) VALUES ($1,$2)`, jobID, workerID); err != nil {

@@ -80,7 +80,12 @@ func main() {
 		       (SELECT min(completed_at) FROM completions cp WHERE cp.job_id = p.job_id) AS first_done,
 		       (SELECT count(*) FROM completions cp WHERE cp.job_id = p.job_id) AS n_done,
 		       p.enqueued_at
-		FROM planted p`)
+		FROM planted p
+		ORDER BY p.job_id`)
+	// job ids are monotonic, so the first row is the first enqueue. Without
+	// ORDER BY, the load-window end was derived from whatever row Postgres
+	// happened to return first, making sustained throughput depend on
+	// physical row order.
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,11 +1,11 @@
 # queue-vs-skip-locked
 
-> **Status: harness complete, not yet measured.** Every arm is built and
-> smoke-tested end to end, `go test ./...` and `golangci-lint run` pass, and
-> `make bench` runs the full sweep — but no measurement in this repository has
-> been accepted as valid yet, so there is no `results/summary.md` and
-> `results/raw/` is empty. See `results/README.md` for what was discarded and
-> why. Run `make bench` to produce a clean set.
+> **Status: measured.** 51 cells in `results/raw/`, 4 reps each with rep 1
+> discarded, `results/summary.md` written. All three arms uphold at-least-once
+> under a real `kill -9` of a worker: zero jobs lost. The measured difference is
+> recovery _latency_, not durability — see `results/summary.md`, and read its
+> Flags section before quoting any p99: the concurrency-1 and -4 cells are
+> saturated by design, so their percentiles are not stationary quantities.
 
 When do you actually need a message broker, and what does a Postgres-only
 queue cost instead? Three arms process the same job payload with the same

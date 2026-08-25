@@ -17,6 +17,18 @@ import (
 	"queue-vs-skip-locked/internal/jobdb"
 )
 
+// maxInFlight caps concurrent enqueues; arrivals beyond it are dropped and
+// reported rather than delaying the arrival schedule. It is deliberately much
+// larger than maxPoolConns: an arrival that waits for a connection is still an
+// arrival that happened on schedule, whereas a DROPPED arrival is offered load
+// that silently never existed. 256 was too tight -- a brief Postgres stall
+// while the worker committed was enough to drop 0.5% of the offered rate.
+const maxInFlight = 1024
+
+// maxPoolConns bounds real Postgres connections (max_connections=300, shared
+// with the workers).
+const maxPoolConns = 96
+
 func main() {
 	arm := flag.String("arm", "skiplocked", "skiplocked|rabbitmq")
 	dsn := flag.String("dsn", os.Getenv("POSTGRES_DSN"), "postgres dsn")
@@ -27,7 +39,9 @@ func main() {
 	flag.Parse()
 
 	ctx := context.Background()
-	pool, err := jobdb.Open(ctx, *dsn)
+	// One connection per in-flight enqueue slot, so the ground-truth insert
+	// never becomes the thing that limits the offered rate.
+	pool, err := jobdb.OpenN(ctx, *dsn, maxPoolConns)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -66,7 +80,6 @@ func main() {
 	// this benchmark exists to measure. At 500/s that bug produced 103/s.
 	interval := time.Duration(float64(time.Second) / *rate)
 	total := int(float64(*rate) * dur.Seconds())
-	const maxInFlight = 256
 	sem := make(chan struct{}, maxInFlight)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -111,15 +124,27 @@ func main() {
 			mu.Unlock()
 		}(jobID)
 	}
+	// The ARRIVAL SCHEDULE ends when the last tick fires. Measuring achieved
+	// rate over time-after-wg.Wait() folded the tail flush of still-in-flight
+	// enqueues into the denominator, understating the offered rate (423/s of
+	// an offered 500/s on a run that had actually dropped nothing) and firing
+	// the saturation warning on a healthy producer.
+	schedElapsed := time.Since(start)
 	wg.Wait()
-	elapsed := time.Since(start)
+	flush := time.Since(start) - schedElapsed
+	elapsed := schedElapsed
 	n = sent
-	fmt.Printf("offered %d, sent %d, dropped %d, late %d, achieved %.1f/s over %.1fs\n",
-		total, sent, dropped, late, float64(sent)/elapsed.Seconds(), elapsed.Seconds())
-	// A handful of late ticks is OS sleep granularity, not saturation; warn
-	// only when arrivals were actually dropped or lateness exceeds 1%.
-	if dropped > 0 || float64(late) > 0.01*float64(total) {
-		fmt.Printf("WARNING: load generator could not hold the offered rate (dropped=%d late=%d)\n", dropped, late)
+	fmt.Printf("offered %d, sent %d, dropped %d, late %d, achieved %.1f/s over %.1fs (tail flush %.1fs)\n",
+		total, sent, dropped, late, float64(sent)/elapsed.Seconds(), elapsed.Seconds(), flush.Seconds())
+	// The gate is the ACHIEVED rate, not the raw late count. At 500/s the
+	// interval is 2ms, so ~2-3% of ticks slip past one interval purely on OS
+	// sleep granularity while the producer still delivers 99.5% of the
+	// offered rate. Warning on `late` alone fired on every healthy run and
+	// trained the reader to ignore the one signal that matters.
+	achieved := float64(sent) / elapsed.Seconds()
+	if dropped > 0 || achieved < 0.99**rate {
+		fmt.Printf("WARNING: load generator could not hold the offered rate (dropped=%d late=%d achieved=%.1f/s of %.1f/s)\n",
+			dropped, late, achieved, *rate)
 	}
 	fmt.Printf("produced %d jobs, last_id=%d\n", n, id-1)
 }
@@ -127,15 +152,28 @@ func main() {
 // enqueue plants the ground-truth row and publishes the job for one arm.
 func enqueue(ctx context.Context, pool *pgxpool.Pool, ch *amqp.Channel, arm string, id int64) error {
 	payload := fmt.Sprintf(`{"id":%d}`, id)
-	if _, err := pool.Exec(ctx, `INSERT INTO planted (job_id) VALUES ($1)`, id); err != nil {
-		return fmt.Errorf("plant: %w", err)
-	}
 	switch arm {
 	case "skiplocked":
-		if _, err := pool.Exec(ctx, `INSERT INTO jobs (job_id, payload) VALUES ($1,$2)`, id, payload); err != nil {
-			return fmt.Errorf("enqueue: %w", err)
+		// Ground truth and the enqueue land in ONE statement, so one commit.
+		// Two separate Execs meant two fsync'd commits per job: at 500/s that
+		// is 1,000 commits/s on top of the worker's own, and the producer
+		// dropped ~5% of arrivals waiting on them -- the load generator
+		// throttling itself under backend pressure, which is the exact bias
+		// this benchmark must not have. It is also more correct: a crash
+		// between the two Execs used to plant a job that was never enqueued,
+		// which reconcile would count as permanent backlog.
+		if _, err := pool.Exec(ctx, `
+			WITH p AS (INSERT INTO planted (job_id) VALUES ($1))
+			INSERT INTO jobs (job_id, payload) VALUES ($1,$2)`, id, payload); err != nil {
+			return fmt.Errorf("plant+enqueue: %w", err)
 		}
+		return nil
 	case "rabbitmq":
+		// The broker arms cannot share a commit with the publish, so the
+		// plant is its own (single) commit, then the publish is confirmed.
+		if _, err := pool.Exec(ctx, `INSERT INTO planted (job_id) VALUES ($1)`, id); err != nil {
+			return fmt.Errorf("plant: %w", err)
+		}
 		confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", "jobs", false, false, amqp.Publishing{
 			DeliveryMode: amqp.Persistent,
 			MessageId:    fmt.Sprintf("%d", id),
