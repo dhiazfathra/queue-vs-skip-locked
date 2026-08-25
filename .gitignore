@@ -1,0 +1,9 @@
+.DS_Store
+.serena/
+.procoder/state/
+.claude/settings.local.json
+.tokensave
+bin/
+node_modules/
+/tmp/
+*.log
